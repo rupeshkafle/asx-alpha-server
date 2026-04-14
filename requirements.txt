@@ -1,0 +1,4 @@
+mcp
+yfinance
+requests
+tenacity
