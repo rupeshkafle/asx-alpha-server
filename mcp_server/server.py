@@ -8,18 +8,15 @@ from functools import wraps
 from typing import Dict, List, Any
 import time
 import hashlib
-import xml.etree.ElementTree as ET
+import json
 import logging
 
 # Centralized Logging Configuration
-# This elevates root server logging to filter out the FastMCP request spam
-# while preserving any crucial framework errors.
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     datefmt="%Y-%m-%d %H:%M:%S"
 )
-# Silence the ultra-verbose FastMCP/Starlette traces
 logging.getLogger("mcp").setLevel(logging.WARNING)
 logging.getLogger("uvicorn").setLevel(logging.WARNING)
 logging.getLogger("starlette").setLevel(logging.WARNING)
@@ -85,6 +82,23 @@ def get_ticker(symbol: str):
     return yf.Ticker(symbol)
 
 
+def calculate_atr(df_hist, period=14):
+    try:
+        if len(df_hist) < period + 1:
+            return None
+        trs = []
+        closes = df_hist['Close'].tolist()
+        highs = df_hist['High'].tolist()
+        lows = df_hist['Low'].tolist()
+        for i in range(1, len(closes)):
+            h, l, pc = highs[i], lows[i], closes[i-1]
+            tr = max(h - l, abs(h - pc), abs(l - pc))
+            trs.append(tr)
+        return round(sum(trs[-period:]) / period, 4)
+    except Exception:
+        return None
+
+
 @mcp.tool()
 @cache(60)
 def get_xjo_conditions() -> dict:
@@ -129,13 +143,13 @@ def get_xjo_conditions() -> dict:
 @mcp.tool()
 def get_asx_stock_signals(ticker: str) -> dict:
     """
-    Generate momentum and volume outbreak signals for a specific ASX stock.
+    Generate momentum, volume, volatility, and liquidity signals for a specific ASX stock.
     
     Args:
         ticker: The 3-letter ASX stock code (e.g., 'ANZ') without '.AX'.
         
-    Returns detailed technical signals including volume surge ratios and price 
-    momentum breakouts to identify immediate high-conviction entries.
+    Returns detailed technical signals including volume surge ratios, bid/ask spreads,
+    Average True Range (ATR), and pre-market gaps to automate comprehensive checklist evaluation.
     """
     logger.info(f"Executing tool: get_asx_stock_signals for {ticker}")
     if not validate_ticker(ticker):
@@ -145,24 +159,36 @@ def get_asx_stock_signals(ticker: str) -> dict:
     hist = t.history(period="30d")
 
     closes = hist["Close"].dropna().tolist()
+    opens = hist["Open"].dropna().tolist()
     vols = hist["Volume"].dropna().tolist()
 
     if len(closes) < 5:
         return {"error": "insufficient_data"}
 
-    info = t.fast_info
+    info = t.info
+    fast_info = t.fast_info
 
-    last = safe(info, "last_price", closes[-1])
-    prev = safe(info, "previous_close", closes[-2])
+    last = safe(fast_info, "last_price", closes[-1])
+    prev = safe(fast_info, "previous_close", closes[-2])
+    today_open = opens[-1] if opens else last
 
-    avg_vol = safe(info, "three_month_average_volume", 1)
+    gap_pct = pct(today_open, prev)
+
+    avg_vol = safe(fast_info, "three_month_average_volume", 1)
     last_vol = vols[-1] if vols else 0
-
     vol_ratio = round((last_vol or 0) / (avg_vol or 1), 2)
 
     wk = pct(closes[-1], closes[-5])
-    high = safe(info, "year_high", max(closes))
+    high = safe(fast_info, "year_high", max(closes))
     dist = pct(closes[-1], high)
+    
+    atr_14 = calculate_atr(hist, period=14)
+    
+    bid = safe(info, "bid")
+    ask = safe(info, "ask")
+    spread_pct = None
+    if bid and ask and ask > 0 and (ask - bid) >= 0:
+        spread_pct = round(((ask - bid) / ask) * 100, 3)
 
     signal = (
         "breakout" if dist >= -2 and vol_ratio > 1.3
@@ -176,6 +202,9 @@ def get_asx_stock_signals(ticker: str) -> dict:
         "ticker": ticker.upper(),
         "price": last,
         "week_pct": wk,
+        "gap_pct": gap_pct,
+        "atr_14": atr_14,
+        "bid_ask_spread_pct": spread_pct,
         "volume_ratio": vol_ratio,
         "signal": signal,
         "liquidity_ok": avg_vol > 500000,
@@ -187,12 +216,6 @@ def get_asx_stock_signals(ticker: str) -> dict:
 def get_risk_parameters(ticker: str) -> dict:
     """
     Calculate strict institutional risk constraints for a given ASX stock.
-    
-    Args:
-        ticker: The 3-letter ASX stock code.
-        
-    Defines hard stops at 8% trail, targets at 25%, and computes 
-    Risk/Reward symmetry, returning a definitive GO / NO_TRADE verdict.
     """
     logger.info(f"Executing tool: get_risk_parameters for {ticker}")
     if not validate_ticker(ticker):
@@ -224,74 +247,80 @@ def get_risk_parameters(ticker: str) -> dict:
     }
 
 
-def fetch_google_news_rss(query: str) -> List[dict]:
+def fetch_asx_announcements(ticker: str, limit: int = 5) -> List[dict]:
+    """Fetch raw announcements from the internal MarkitDigital API wrapper used by ASX"""
     try:
-        url = f"https://news.google.com/rss/search?q={query}+stock&hl=en-AU&gl=AU&ceid=AU:en"
+        url = f"https://asx.api.markitdigital.com/asx-research/1.0/companies/{ticker.upper()}/announcements?count={limit}&investor_relations=true"
         r = requests.get(url, timeout=5)
-        root = ET.fromstring(r.content)
-
-        items = []
-        for item in root.findall(".//item")[:10]:
-            title = item.find("title").text if item.find("title") is not None else ""
-            link = item.find("link").text if item.find("link") is not None else ""
-
-            if title:
-                items.append({
-                    "title": title,
-                    "publisher": "Google News",
-                    "date": now(),
-                    "url": link
+        if r.status_code == 200:
+            data = r.json().get("data", {})
+            items = data.get("items", [])
+            results = []
+            for item in items:
+                date_str = item.get("date", "")
+                if date_str:
+                    try:
+                        dt = datetime.strptime(date_str, "%Y-%m-%dT%H:%M:%S.%fZ")
+                        date_str = dt.strftime("%d %b %Y %H:%M")
+                    except Exception:
+                        pass
+                results.append({
+                    "title": item.get("headline", ""),
+                    "publisher": "ASX Announcements",
+                    "date": date_str,
+                    "is_price_sensitive": item.get("isPriceSensitive", False),
+                    "document_key": item.get("documentKey", "")
                 })
-
-        return items
+            return results
     except Exception as e:
-        logger.error(f"Failed to fetch Google RSS for {query}: {e}")
-        return []
+        logger.error(f"Failed to fetch MarkitDigital ASX API for {ticker}: {e}")
+    return []
 
 
 @mcp.tool()
 def get_stock_news(ticker: str, limit: int = 10) -> List[dict]:
     """
-    Aggregate the latest critical news developments and press releases for a stock.
+    Aggregate the latest critical news developments and OFFICIAL ASX announcements for a stock.
     
     Args:
         ticker: The 3-letter ASX stock code.
-        limit: Max number of recent articles to return (up to 10).
+        limit: Max number of recent articles/announcements to return.
         
-    Returns highly structured deduplicated news entries combining 
-    Yahoo Finance and Google News feeds for catalyst scoping.
+    Returns structured Official ASX Announcements (flagged if price-sensitive)
+    along with global news syndications for catalyst scoping.
     """
     logger.info(f"Executing tool: get_stock_news for {ticker}")
     if not validate_ticker(ticker):
         return [{"error": "invalid_ticker"}]
 
     symbol = f"{ticker.upper()}.AX"
+    
+    # 1. Official ASX Announcements Target
+    announcements = fetch_asx_announcements(ticker, limit=5)
+    
+    # 2. Yahoo Finance General News Target
     t = get_ticker(symbol)
-
     yahoo_news = t.news or []
-    results = []
+    general_news = []
 
     for n in yahoo_news:
         title = (n.get("title") or "").strip()
         if not title:
             continue
-
         timestamp = n.get("providerPublishTime")
         date_str = datetime.fromtimestamp(timestamp).strftime("%d %b %Y") if timestamp else "unknown"
-
-        results.append({
+        general_news.append({
             "title": title,
             "publisher": n.get("publisher") or "Yahoo Finance",
             "date": date_str,
-            "url": n.get("link") or ""
+            "is_price_sensitive": False
         })
 
-    if len(results) < 5:
-        results.extend(fetch_google_news_rss(ticker))
-
+    # Merge intelligently prioritizing official ASX drops
+    results = announcements + general_news
+    
     seen = set()
     cleaned = []
-
     for r in results:
         key = r["title"].lower().strip()
         if key and key not in seen:
@@ -299,12 +328,12 @@ def get_stock_news(ticker: str, limit: int = 10) -> List[dict]:
             cleaned.append(r)
 
     if not cleaned:
-        logger.warning(f"No reliable news found for {ticker}")
+        logger.warning(f"No reliable news or announcements found for {ticker}")
         return [{
-            "title": f"No reliable news found for {ticker.upper()}",
+            "title": f"No news or announcements reported for {ticker.upper()}",
             "publisher": "system",
             "date": now(),
-            "url": ""
+            "is_price_sensitive": False
         }]
 
     return cleaned[:limit]
@@ -314,11 +343,6 @@ def get_stock_news(ticker: str, limit: int = 10) -> List[dict]:
 def get_trade_setup(ticker: str) -> dict:
     """
     Fetch a full composite suite of technicals, risk parameters, and news.
-    
-    Args:
-        ticker: The 3-letter ASX stock code.
-        
-    Acts as a comprehensive convenience wrapper for a single payload ingestion.
     """
     logger.info(f"Executing composite tool: get_trade_setup for {ticker}")
     return {
@@ -330,8 +354,7 @@ def get_trade_setup(ticker: str) -> dict:
 
 
 def main():
-    # Only the initial server-start gets logged directly to stdout/stderr.
-    logger.info("🚀 Starting ASX Alpha MCP Server (v2.1 FastMCP Managed Component)")
+    logger.info("🚀 Starting ASX Alpha MCP Server (v3.0 - Level 1 Automation & ASX API)")
     mcp.run(transport="stdio")
 
 
